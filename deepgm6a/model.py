@@ -1,0 +1,246 @@
+import torch
+from torch import nn
+import random
+from . import utils
+
+# --- 保留模块：注意力池化 (用于 DeepGm6A_Ensemble) ---
+class AttentionPool(nn.Module):
+    def __init__(self, input_dim):
+        super().__init__()
+        self.attn = nn.Sequential(
+            nn.Linear(input_dim, 64),
+            nn.Tanh(),
+            nn.Linear(64, 1)
+        )
+
+    def forward(self, x):
+        # x shape: [Batch, Time, Features]
+        scores = self.attn(x) 
+        weights = nn.functional.softmax(scores, dim=1)
+        # 加权求和: [Batch, Time, Feat] * [Batch, Time, 1] -> [Batch, Feat]
+        return (x * weights).sum(dim=1), weights
+
+# --- 残差膨胀卷积块 (核心骨架) ---
+class ResBlock1d(nn.Module):
+    def __init__(self, channels, kernel_size=3, dilation=1):
+        super().__init__()
+        padding = (kernel_size - 1) * dilation // 2
+        
+        self.conv1 = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size, padding=padding, dilation=dilation),
+            nn.BatchNorm1d(channels),
+            nn.GELU()
+        )
+        self.conv2 = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size, padding=padding, dilation=dilation),
+            nn.BatchNorm1d(channels),
+            nn.GELU()
+        )
+        
+    def forward(self, x):
+        return x + self.conv2(self.conv1(x))
+
+class DilatedStack(nn.Module):
+    def __init__(self, channels, layers=4):
+        super().__init__()
+        self.net = nn.Sequential()
+        for i in range(layers):
+            self.net.add_module(
+                f'block_{i}', 
+                ResBlock1d(channels, dilation=2**i)
+            )
+            
+    def forward(self, x):
+        x = x.permute(0, 2, 1) 
+        x = self.net(x)
+        x = x.permute(0, 2, 1) 
+        return x
+
+# --- 辅助模块 ---
+class Permute(nn.Module):
+    def __init__(self, *order):
+        super().__init__()
+        self.order = order
+    def forward(self, x): return x.permute(self.order)
+
+class Onehot(nn.Module):
+    def __init__(self, n):
+        super().__init__()
+        self.n = n
+    def forward(self, x):
+        return nn.functional.one_hot(x.type(torch.long), num_classes=self.n).type(torch.float32)
+
+# --- [修改] 核心模型：DeepGm6A (原 SRAMP) ---
+class DeepGm6A(nn.Module):
+    def __init__(self, mode='full', halfseqlen=400, oh=True):
+        super().__init__()
+        self.mode = mode
+        self.halfseqlen = halfseqlen
+        
+        if oh: self.oh = Onehot(6)
+        else: self.oh = oh
+        
+        # === 核心架构：移除 Inception，使用标准卷积投影 ===
+        self.conv_model = nn.Sequential(
+            Permute(0, 2, 1),
+            # 1. 基础投影层
+            nn.Conv1d(6, utils.conv_len, kernel_size=3, padding=1),
+            nn.BatchNorm1d(utils.conv_len),
+            nn.GELU(),
+            # 2. 卷积层
+            nn.Conv1d(utils.conv_len, utils.conv_len, kernel_size=3, padding=1),
+            nn.BatchNorm1d(utils.conv_len),
+            nn.GELU(),
+            Permute(0, 2, 1),
+        )
+        
+        self.token_emb = nn.Sequential(
+            nn.Linear(6, utils.latent - utils.conv_len - utils.emb_len)
+        )
+        
+        self.genometrans = nn.Sequential(
+            nn.Linear(utils.emb_len, utils.emb_len),
+        )
+        
+        self.trans = DilatedStack(utils.latent, layers=4) 
+        self.lstm = nn.GRU(utils.latent, utils.latent // 2, num_layers=2, bidirectional=True, batch_first=True, dropout=0.2) 
+        
+        self.tail = nn.Sequential(
+            nn.Dropout(0.2),
+            nn.Linear(utils.latent + utils.fea_len, utils.latent // 4),
+            Permute(0, 2, 1), nn.BatchNorm1d(utils.latent // 4), Permute(0, 2, 1),
+            nn.GELU(),
+            nn.Linear(utils.latent // 4, utils.latent // 8),
+            Permute(0, 2, 1), nn.BatchNorm1d(utils.latent // 8), Permute(0, 2, 1),
+            nn.GELU(),
+            nn.Linear(utils.latent // 8, 2),
+        )
+        
+    def forward(self, x, emb, *args):
+        if self.oh: x = self.oh(x)
+        
+        te = self.token_emb(x)
+        me = self.conv_model(x)
+        x = torch.cat([te, me], axis=-1)
+
+        if self.mode == 'seqonly': emb = emb.zero_()
+        elif self.mode == 'genomeonly': x = x.zero_()
+        
+        y = self.genometrans(emb)
+        x = torch.cat([x, y], axis=-1)
+        
+        x = self.trans(x) 
+        x = self.lstm(x)[0]
+        x = self.tail(x)
+        
+        return x[:, x.shape[1] // 2]
+
+# --- [修改] 多示例集成模型：DeepGm6A_Ensemble (原 MultiSRAMP) ---
+class DeepGm6A_Ensemble(nn.Module):
+    def __init__(self, mode='full', halfseqlen=400, oh=True, base_model=None):
+        super().__init__()
+        # [修改] 参数 sramp 改为 base_model，属性 self.sramp 改为 self.model
+        if not base_model: 
+            self.model = DeepGm6A(mode=mode, halfseqlen=halfseqlen, oh=oh)
+        else: 
+            self.model = base_model
+        
+        self.attn_pool = AttentionPool(2)
+
+    def forward(self, x, emb, *args):
+        if self.training and random.random() < 0.5:
+             emb[:, :, :, -3:] = 0
+
+        b, t, l = x.shape
+        _, _, _, e = emb.shape
+
+        x_flat = x.reshape(b * t, l)
+        emb_flat = emb.reshape(b * t, l, e)
+
+        # [修改] 调用 self.model 而不是 self.sramp
+        out_flat = self.model(x_flat, emb_flat, *args) 
+        out = out_flat.view(b, t, -1) 
+
+        weighted_out, weights = self.attn_pool(out) 
+        return weighted_out[:, -1:]
+
+    
+class TriLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+    
+    def forward(self, x, y):
+        # x 是 logits，y 是标签
+        return nn.functional.binary_cross_entropy_with_logits(x, y[:, -1:])
+
+sw = 2
+class DeepPromise(nn.Module):
+    def __init__(self, mode='enac'):
+        super().__init__()
+        self.mode = mode
+        self.oh = Onehot(6)
+        self.uf = torch.nn.Unfold((sw, 5))
+        self.emb = nn.Linear(5, 5)
+        self.conv1 = nn.Sequential(
+            self.gen_conv_block(5, 64),
+            nn.Dropout(0.2),
+            self.gen_conv_block(64, 64),
+            nn.Dropout(0.2),
+            self.gen_conv_block(64, 64),
+            nn.Dropout(0.2),
+            self.gen_conv_block(64, 64),
+        )
+        self.head = nn.Sequential(
+            nn.Flatten(),
+            nn.Dropout(0.2),
+            nn.Linear(3712, 64),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(64, 1),
+        )
+        
+    def gen_conv_block(self, i, o):
+        return nn.Sequential(
+            nn.Conv1d(i, o, 5),
+            nn.ReLU(),
+            nn.MaxPool1d(2)
+        )
+        
+    def forward(self, x, emb, *args):
+        b, l = x.shape
+        x = self.oh(x)[:, :, :-1]
+        
+        if self.mode == 'enac':
+            x = x.unsqueeze(1)
+            x = self.uf(x).reshape((b, -1, 5, l-sw+1))
+            x = x.sum(axis=1) / sw
+        elif self.mode == 'embedding':
+            x = self.emb(x).transpose(1, 2)
+        elif self.mode == 'onehot':
+            x = x.transpose(1, 2)
+        else:
+            raise Exception('wrong mode')
+        x = self.conv1(x)
+        x = self.head(x)[:, 0]
+        return x
+
+class DeepPromiseEnsemble(nn.Module):
+    def __init__(self, *models):
+        super().__init__()
+        self.models = models
+        self.w = nn.Parameter(torch.tensor([0.3, 0.3, 0.3]))
+        
+    def forward(self, *x):
+        device = self.w.device
+        x = torch.cat([model(*x).unsqueeze(-1).detach().to(device) for model in self.models], dim=-1).to(device)
+        x = (self.w * x).sum(axis=-1)
+        return x
+        
+
+class DPLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.loss = nn.BCEWithLogitsLoss()
+    
+    def forward(self, x, y):
+        return self.loss(x, y[:, -1])
